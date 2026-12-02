@@ -203,7 +203,7 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
         `   ${REDIRECT_URI}`,
         "2. Shopify requires an IP allowlist on apps installed outside their organization. In the Dev Dashboard, open the app → Settings → IP allowlist and add this computer's public IP address (or your internet provider's network, ASN).",
         "3. Setup opens Shopify's approval page; approve the app there.",
-        `Shopify gives an access token that expires every hour. The server renews it with the client secret in ${CONFIG_FILE} and a refresh token kept in ./${TOKEN_FILE}, both readable only by you.`,
+        `Shopify gives an access token that expires every hour. The server renews it with the client secret in ${CONFIG_FILE} and a refresh token kept in ./${TOKEN_DIR}/token.json, both readable only by you.`,
       ].join("\n"),
       "Approve in the browser",
       io
@@ -735,7 +735,7 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
     );
     p.log.message(
       auth.mode === "approved"
-        ? `The client secret is saved in ${CONFIG_FILE} and the expiring token with its refresh token in ./${TOKEN_FILE}, in plain text and readable only by you. Both are added to .gitignore when this folder is a git repo.`
+        ? `The client secret is saved in ${CONFIG_FILE} and the expiring token with its refresh token in ./${TOKEN_DIR}/token.json, in plain text and readable only by you. Both are added to .gitignore when this folder is a git repo.`
         : `The ${auth.mode === "access-token" ? "token" : "client secret"} is saved in plain text, readable only by you, and ${CONFIG_FILE} is added to .gitignore when this folder is a git repo.`,
       io
     );

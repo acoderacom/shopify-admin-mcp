@@ -90,14 +90,30 @@ describe("exchangeCode", () => {
     const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ access_token: "shpat_abc", scope: "read_themes,write_themes" }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(exchangeCode(INPUT, "auth-code")).resolves.toEqual({ accessToken: "shpat_abc", scope: "read_themes,write_themes" });
+    await expect(exchangeCode(INPUT, "auth-code")).resolves.toEqual({ accessToken: "shpat_abc", scope: "read_themes,write_themes", tokens: undefined });
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(url).toBe("https://mystore.myshopify.com/admin/oauth/access_token");
+    // expiring=1 asks for an expiring token, which Shopify requires for apps created on or after December 1, 2026
     expect(Object.fromEntries(new URLSearchParams(String(init!.body)))).toEqual({
       client_id: "client-id",
       client_secret: "shpss_secret",
       code: "auth-code",
+      expiring: "1",
     });
+  });
+
+  it("returns the expiring token with its refresh token and their expiry times", async () => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ access_token: "shpat_x", scope: "write_themes", expires_in: 3600, refresh_token: "shprt_y", refresh_token_expires_in: 7776000 })
+    );
+    const before = Date.now();
+    const result = await exchangeCode(INPUT, "auth-code");
+    expect(result).toMatchObject({
+      accessToken: "shpat_x",
+      tokens: { store: "mystore.myshopify.com", clientId: "client-id", accessToken: "shpat_x", refreshToken: "shprt_y", scope: "write_themes" },
+    });
+    expect(result.tokens!.accessTokenExpiresAt).toBeGreaterThanOrEqual(before + 3_600_000);
+    expect(result.tokens!.refreshTokenExpiresAt).toBeGreaterThanOrEqual(before + 7_776_000_000);
   });
 
   it("reports Shopify's reason, including from an HTML error page", async () => {

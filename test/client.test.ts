@@ -195,6 +195,23 @@ describe("GraphQLClient", () => {
   });
 });
 
+describe("forbidden requests", () => {
+  it("explains a 403: a retired token, a blocking allowlist, or an IP outside it", async () => {
+    const run = async (body: string) => {
+      vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => new Response(body, { status: 403 })));
+      const client = new GraphQLClient(new AuthProvider(tokenConfig), tokenConfig);
+      return client.execute("{ shop { name } }").catch((err: Error) => err.message);
+    };
+    expect(await run('{"errors":"[API] Non-expiring access tokens are no longer accepted for the Admin API"}')).toContain(
+      "approve the app in the browser to get an expiring one"
+    );
+    expect(await run('{"errors":"[API] This app blocks all Admin API requests made with its access tokens."}')).toContain(
+      "blocks every Admin API request"
+    );
+    expect(await run('{"errors":"Forbidden"}')).toContain("add this computer's public IP address");
+  });
+});
+
 describe("AuthProvider", () => {
   it("returns a static access token without network calls", async () => {
     await expect(new AuthProvider(tokenConfig).getAccessToken()).resolves.toBe("shpat_test");

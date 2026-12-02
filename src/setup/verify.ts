@@ -79,10 +79,13 @@ export async function verifyCredentials(store: string, auth: AuthAnswers): Promi
     disableThemeWrites: true,
     lockThemes: true,
     disableRawGraphql: false,
+    // An approval in the browser is checked with its access token, which the wizard keeps current
     auth:
       auth.mode === "access-token"
         ? { mode: "access-token", accessToken: auth.accessToken }
-        : { mode: "client-credentials", clientId: auth.clientId, clientSecret: auth.clientSecret },
+        : auth.mode === "approved"
+          ? { mode: "access-token", accessToken: auth.tokens.accessToken }
+          : { mode: "client-credentials", clientId: auth.clientId, clientSecret: auth.clientSecret },
   };
 
   const client = new GraphQLClient(new AuthProvider(config), config);

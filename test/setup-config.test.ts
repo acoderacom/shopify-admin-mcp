@@ -288,6 +288,55 @@ describe("writeMcpConfig", () => {
   });
 });
 
+describe("an approval in the browser", () => {
+  const TOKENS = {
+    store: "mystore.myshopify.com",
+    clientId: "client-id",
+    accessToken: "shpat_expiring",
+    accessTokenExpiresAt: 1,
+    refreshToken: "shprt_refresh",
+    refreshTokenExpiresAt: 2,
+    scope: "write_themes",
+  };
+  const approved = (tokenFile: string): SetupAnswers => ({
+    ...answers,
+    auth: { mode: "approved", clientId: "client-id", clientSecret: "shpss_secret", tokens: TOKENS, tokenFile },
+  });
+
+  it("puts the client credentials and the token file in env, not the token, and reads them back", () => {
+    const config = applyAnswers(
+      { mcpServers: { "shopify-admin-mcp": { args: ["@acodera/shopify-admin-mcp"], env: { SHOPIFY_ACCESS_TOKEN: "shpat_old" } } } },
+      approved("/project/.shopify-admin-mcp/token.json")
+    );
+    expect(config.mcpServers!["shopify-admin-mcp"]!.env).toEqual({
+      SHOPIFY_STORE: "mystore.myshopify.com",
+      SHOPIFY_CLIENT_ID: "client-id",
+      SHOPIFY_CLIENT_SECRET: "shpss_secret",
+      SHOPIFY_TOKEN_FILE: "/project/.shopify-admin-mcp/token.json",
+    });
+    expect(describeExisting(config)).toMatchObject({
+      authMode: "approved",
+      clientId: "client-id",
+      clientSecret: "shpss_secret",
+      tokenFile: "/project/.shopify-admin-mcp/token.json",
+    });
+    // Another sign-in drops the token file
+    expect(applyAnswers(config, answers).mcpServers!["shopify-admin-mcp"]!.env).not.toHaveProperty("SHOPIFY_TOKEN_FILE");
+  });
+
+  it("saves the tokens in a private file and keeps their folder out of git", async () => {
+    git("init", "-q");
+    const tokenFile = path.join(dir, ".shopify-admin-mcp", "token.json");
+    const result = await saveSetup(dir, approved(tokenFile));
+
+    expect(result).toMatchObject({ tokenFile, gitignore: "added", tracked: false });
+    expect(JSON.parse(await readFile(tokenFile, "utf8"))).toEqual(TOKENS);
+    if (process.platform !== "win32") expect((await stat(tokenFile)).mode & 0o777).toBe(0o600);
+    expect(await readFile(path.join(dir, ".gitignore"), "utf8")).toBe(".mcp.json\n.shopify-admin-mcp/\n");
+    await expect(ensureGitignored(dir, true)).resolves.toEqual({ result: "already-ignored", tracked: false });
+  });
+});
+
 describe("saveSetup", () => {
   it("creates an upload folder chosen in this run", async () => {
     const uploadDir = path.join(dir, "uploads");

@@ -8,12 +8,18 @@ import { createServer } from "./server.js";
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+const AUTH_DESCRIPTIONS = {
+  "access-token": "access token",
+  "client-credentials": "client credentials",
+  "refresh-token": "expiring token from the browser approval",
+} as const;
+
 /** Starts the MCP server over stdio. */
 export async function main() {
   const config = parseArgs(process.argv);
 
   console.error(
-    `Connecting to ${config.store} (API ${config.apiVersion}, ${config.auth.mode === "access-token" ? "access token" : "client credentials"}${config.readOnly ? ", read-only" : ""})...`
+    `Connecting to ${config.store} (API ${config.apiVersion}, ${AUTH_DESCRIPTIONS[config.auth.mode]}${config.readOnly ? ", read-only" : ""})...`
   );
 
   const client = new GraphQLClient(new AuthProvider(config), config);

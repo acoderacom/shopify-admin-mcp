@@ -36,7 +36,9 @@ export interface Config {
   disableRawGraphql: boolean;
   auth:
     | { mode: "access-token"; accessToken: string }
-    | { mode: "client-credentials"; clientId: string; clientSecret: string };
+    | { mode: "client-credentials"; clientId: string; clientSecret: string }
+    /** An expiring token from approving the app in the browser, kept current in tokenFile (an absolute path). */
+    | { mode: "refresh-token"; clientId: string; clientSecret: string; tokenFile: string };
 }
 
 export const DEFAULT_API_VERSION = "2026-10";
@@ -117,6 +119,7 @@ export function parseArgs(argv: string[]): Config {
     DEFAULT_API_VERSION;
   const uploadDir = getArg(argv, "--upload-dir") ?? getEnv("SHOPIFY_UPLOAD_DIR");
   const themeDir = getArg(argv, "--theme-dir") ?? getEnv("SHOPIFY_THEME_DIR");
+  const tokenFile = getArg(argv, "--token-file") ?? getEnv("SHOPIFY_TOKEN_FILE");
 
   if (!store) fail("--store is required (e.g. --store mystore.myshopify.com)");
 
@@ -158,6 +161,15 @@ export function parseArgs(argv: string[]): Config {
 
   if (accessToken) {
     return { ...base, auth: { mode: "access-token", accessToken } };
+  }
+
+  if (tokenFile) {
+    if (!clientId || !clientSecret) {
+      fail(
+        `A token file needs the app's client ID and secret to refresh its token: ${clientId ? "SHOPIFY_CLIENT_SECRET (--client-secret)" : "SHOPIFY_CLIENT_ID (--client-id)"} is missing`
+      );
+    }
+    return { ...base, auth: { mode: "refresh-token", clientId, clientSecret, tokenFile: path.resolve(tokenFile) } };
   }
 
   if (clientId && clientSecret) {

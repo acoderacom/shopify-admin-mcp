@@ -47,6 +47,17 @@ function retryAfterMs(res: Response): number | null {
   return Number.isFinite(ms) ? Math.max(0, Math.ceil(ms)) : null;
 }
 
+// A 403 for the whole request is usually the app's IP allowlist or a retired kind of token, not a missing scope
+export function forbiddenHint(text: string): string {
+  if (/non-expiring access tokens are no longer accepted/i.test(text)) {
+    return " Shopify no longer accepts this app's non-expiring token. Run `npx -y @acodera/shopify-admin-mcp@latest setup` again and approve the app in the browser to get an expiring one.";
+  }
+  if (/blocks all admin api requests/i.test(text)) {
+    return " The app's IP allowlist in the Dev Dashboard blocks every Admin API request. Allow this computer's public IP address instead.";
+  }
+  return " If the app has an IP allowlist (Dev Dashboard → the app → Settings → IP allowlist), add this computer's public IP address or your internet provider's network (ASN); otherwise check the app's access scopes.";
+}
+
 export class GraphQLClient {
   private auth: AuthProvider;
   private endpoint: string;
@@ -91,7 +102,7 @@ export class GraphQLClient {
       if (!res.ok) {
         const text = await res.text();
         throw new Error(
-          `Shopify API request failed (${res.status}): ${text.slice(0, 500)}`
+          `Shopify API request failed (${res.status}): ${text.slice(0, 500)}${res.status === 403 ? forbiddenHint(text) : ""}`
         );
       }
 

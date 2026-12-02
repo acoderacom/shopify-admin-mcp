@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import semver from "semver";
 import { githubRaw } from "./github.js";
@@ -50,6 +50,8 @@ export interface ProjectDocsInput {
   kind: ProjectKind;
   /** Replace an existing THEME.md, since it describes the theme being replaced: with the version's spec for Horizon, with a blank file for another theme. */
   replaceThemeMd: boolean;
+  /** Replace a CLAUDE.md that neither template wrote, keeping it as CLAUDE.md.bak; otherwise it's kept as it is. */
+  replaceClaudeMd?: boolean;
   details: ProjectDetails;
 }
 
@@ -59,6 +61,8 @@ export interface ProjectDocsResult {
   files: Array<{ name: TemplateFile; action: DocAction }>;
   /** Whether CLAUDE.md still has [agent: …] placeholders for Claude to fill in. */
   placeholdersLeft: boolean;
+  /** Where a replaced CLAUDE.md that setup didn't write was kept. */
+  claudeMdBackup?: string;
 }
 
 const STATUSES = ["supported", "draft", "retired"];
@@ -158,6 +162,8 @@ export function fillTemplate(text: string, details: ProjectDetails): string {
     .split("\n")
     .flatMap((line) => {
       if (line.includes(PLACEHOLDER.password) && !storefrontPassword && details.passwordProtected === false) return [];
+      // A password filled in earlier goes once the storefront no longer has one
+      if (line.startsWith("- Storefront password") && !storefrontPassword && details.passwordProtected === false) return [];
       line = put(line, PLACEHOLDER.store, store);
       line = put(line, PLACEHOLDER.storeKind, storeKind);
       line = put(line, PLACEHOLDER.themeId, liveTheme?.id);
@@ -219,11 +225,24 @@ export function claudeMdKind(text: string): ProjectKind | undefined {
   return undefined;
 }
 
+// A free name for the backup of a CLAUDE.md setup replaces: CLAUDE.md.bak, then CLAUDE.md.bak2 and so on
+async function backupName(file: string): Promise<string> {
+  for (let n = 1; ; n++) {
+    const candidate = `${file}.bak${n === 1 ? "" : n}`;
+    const taken = await stat(candidate).then(
+      () => true,
+      () => false
+    );
+    if (!taken) return candidate;
+  }
+}
+
 /**
  * Writes the template's docs for the project into dir. CLAUDE.md gets the store filled in, and one
  * that's already there keeps everything except those details, unless it was written for the other
- * kind of theme: then it's replaced. THEME.md is replaced only when asked. customizations.md is the
- * project's change log, so one that's already there is always kept.
+ * kind of theme: then it's replaced. One neither template wrote is replaced only when asked, and kept
+ * as a backup. THEME.md is replaced only when asked. customizations.md is the project's change log,
+ * so one that's already there is always kept.
  */
 export async function writeProjectDocs(dir: string, input: ProjectDocsInput): Promise<ProjectDocsResult> {
   const { kind } = input;
@@ -242,6 +261,7 @@ export async function writeProjectDocs(dir: string, input: ProjectDocsInput): Pr
 
   const files: ProjectDocsResult["files"] = [];
   let placeholdersLeft = false;
+  let claudeMdBackup: string | undefined;
   for (const name of TEMPLATE_FILES) {
     const file = path.join(dir, name);
     const current = await readIfExists(file);
@@ -249,7 +269,17 @@ export async function writeProjectDocs(dir: string, input: ProjectDocsInput): Pr
     // A CLAUDE.md written for the other kind of theme is replaced, not updated
     let updates = false;
     if (name === "CLAUDE.md") {
-      updates = current !== undefined && claudeMdKind(current) !== (kind === "horizon" ? "other" : "horizon");
+      const currentKind = current === undefined ? undefined : claudeMdKind(current);
+      const foreign = current !== undefined && currentKind === undefined;
+      if (foreign && !input.replaceClaudeMd) {
+        files.push({ name, action: "kept" });
+        continue;
+      }
+      if (foreign) {
+        claudeMdBackup = await backupName(file);
+        await writeFile(claudeMdBackup, current!);
+      }
+      updates = currentKind === kind;
       next = fillTemplate(updates ? current! : template.get(name)!, details);
       placeholdersLeft = next.includes("[agent:");
     } else if (name === "THEME.md") {
@@ -268,5 +298,5 @@ export async function writeProjectDocs(dir: string, input: ProjectDocsInput): Pr
     if (next !== undefined && next !== current) await writeFile(file, next);
     files.push({ name, action });
   }
-  return { files, placeholdersLeft };
+  return { files, placeholdersLeft, claudeMdBackup };
 }

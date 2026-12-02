@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import * as p from "@clack/prompts";
+import { TOKEN_DIR, TOKEN_FILE, readTokenFile, refreshTokenSet, type TokenSet } from "../auth/token-file.js";
 import { isValidStore, normalizeStore } from "../utils/cli.js";
 import {
   CONFIG_FILE,
@@ -49,6 +50,8 @@ export interface WizardOptions {
   openInBrowser: (url: string) => void;
   /** Creates the theme folder for a live-site project, emptying it first when asked. */
   prepareThemeDir: (empty: boolean) => Promise<void>;
+  /** Renews an approval's expiring access token with its refresh token; defaults to asking Shopify. */
+  renewApproval?: (tokens: TokenSet, clientSecret: string) => Promise<TokenSet>;
   /** Streams the prompts use instead of the terminal, for tests. */
   input?: Readable;
   output?: Writable;
@@ -60,11 +63,14 @@ const UPLOADS_FOLDER = "uploads";
 const AUTH_LABELS: Record<AuthAnswers["mode"], string> = {
   "access-token": "Access token",
   "client-credentials": "Client ID and secret",
+  approved: "Client ID and secret, approved in the browser (expiring token, renewed automatically)",
 };
 // The client credentials grant only works on stores in the app's own organization; elsewhere the
-// user approves the app in the browser and setup saves the access token that gives
-type AuthChoice = AuthAnswers["mode"] | "browser";
+// user approves the app in the browser and setup saves the expiring token that gives, with what renews it
+type AuthChoice = "access-token" | "client-credentials" | "browser" | "keep";
 const BROWSER_APPROVAL = "Client ID and secret, approved in the browser";
+// An access token this close to expiring is renewed before setup uses it
+const RENEW_MARGIN_MS = 5 * 60_000;
 
 class Cancelled extends Error {}
 // Ends setup without writing anything, after saying why
@@ -85,6 +91,8 @@ type ProjectAnswer =
       horizon: HorizonVersion;
       /** Whether the theme folder has files or THEME.md exists, which the project replaces. */
       replace: boolean;
+      /** Whether to replace a CLAUDE.md setup didn't write, keeping it as a backup. */
+      replaceClaudeMd: boolean;
       storefrontPassword?: string;
     }
   | {
@@ -93,6 +101,8 @@ type ProjectAnswer =
       theme: StoreTheme;
       /** Whether to empty ./theme and start THEME.md blank again. */
       reset: boolean;
+      /** Whether to replace a CLAUDE.md setup didn't write, keeping it as a backup. */
+      replaceClaudeMd: boolean;
       storefrontPassword?: string;
     };
 
@@ -178,8 +188,12 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
     return value.trim() || current;
   };
 
-  // Set when the access token came from approving the app in the browser
-  let approvedInBrowser = false;
+  // An approval saved by an earlier run, which can be kept for the same store and app
+  const savedApproval = existing.authMode === "approved" && existing.tokenFile && existing.clientId && existing.clientSecret
+    ? await readTokenFile(existing.tokenFile).catch(() => undefined)
+    : undefined;
+  const keepable = (store: string) =>
+    savedApproval && savedApproval.store === store && savedApproval.clientId === existing.clientId ? savedApproval : undefined;
 
   const askApproval = async (store: string): Promise<AuthAnswers> => {
     p.note(
@@ -187,8 +201,9 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
         "For an app installed on a store outside the app's organization, where the client ID and secret alone are refused.",
         "1. In the Dev Dashboard, add this redirect URL to the app's version, then release the version:",
         `   ${REDIRECT_URI}`,
-        "2. Setup opens Shopify's approval page; approve the app there.",
-        `The client secret is only used for the approval and isn't saved: ${CONFIG_FILE} gets the access token.`,
+        "2. Shopify requires an IP allowlist on apps installed outside their organization. In the Dev Dashboard, open the app → Settings → IP allowlist and add this computer's public IP address (or your internet provider's network, ASN).",
+        "3. Setup opens Shopify's approval page; approve the app there.",
+        `Shopify gives an access token that expires every hour. The server renews it with the client secret in ${CONFIG_FILE} and a refresh token kept in ./${TOKEN_FILE}, both readable only by you.`,
       ].join("\n"),
       "Approve in the browser",
       io
@@ -223,8 +238,12 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
           options.openInBrowser(url);
           p.log.message("Waiting for the approval (up to 5 minutes)...", io);
         });
-        approvedInBrowser = true;
         p.log.success(`Approved. Scopes granted: ${result.scope || "none listed"}`, io);
+        if (result.tokens) {
+          return { mode: "approved", clientId, clientSecret, tokens: result.tokens, tokenFile: path.join(cwd, TOKEN_FILE) };
+        }
+        // Only an app created before December 1, 2026 can still get a token that never expires
+        p.log.warn("Shopify gave a token that never expires instead of an expiring one, so it's saved as an access token.", io);
         return { mode: "access-token", accessToken: result.accessToken };
       } catch (err) {
         p.log.error(`Couldn't get the approval: ${errorMessage(err)}`, io);
@@ -233,19 +252,24 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
   };
 
   const askAuth = async (store: string, current: AuthAnswers | undefined): Promise<AuthAnswers> => {
+    const saved = keepable(store);
+    const previous = current?.mode ?? existing.authMode ?? "access-token";
     const choice = await ask(
       p.select<AuthChoice>({
         ...io,
         message: "How does the app authenticate?",
-        initialValue: approvedInBrowser ? "browser" : (current?.mode ?? existing.authMode ?? "access-token"),
+        initialValue: previous === "approved" ? (saved && !current ? "keep" : "browser") : previous,
         options: [
+          ...(saved ? [{ value: "keep" as const, label: `${BROWSER_APPROVAL}: keep the approval saved here` }] : []),
           { value: "access-token", label: AUTH_LABELS["access-token"] },
           { value: "client-credentials", label: AUTH_LABELS["client-credentials"] },
-          { value: "browser", label: BROWSER_APPROVAL },
+          { value: "browser", label: saved ? `${BROWSER_APPROVAL}: approve again` : BROWSER_APPROVAL },
         ],
       })
     );
-    approvedInBrowser = false;
+    if (choice === "keep") {
+      return { mode: "approved", clientId: existing.clientId!, clientSecret: existing.clientSecret!, tokens: saved!, tokenFile: existing.tokenFile! };
+    }
     if (choice === "browser") return askApproval(store);
     const mode = choice;
     if (mode === "access-token") {
@@ -262,6 +286,20 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
     );
     const known = current?.mode === "client-credentials" ? current.clientSecret : (existing.clientSecret ?? "");
     return { mode, clientId: clientId.trim(), clientSecret: await askSecret("Client secret", known) };
+  };
+
+  // An approval's access token lasts an hour, so one about to expire is renewed before a check.
+  // The renewed pair replaces the old one in the answers, and is what gets saved.
+  const renew = options.renewApproval ?? refreshTokenSet;
+  const checkStore = async (store: string, auth: AuthAnswers): Promise<{ result: VerifyResult; auth: AuthAnswers }> => {
+    if (auth.mode === "approved" && auth.tokens.accessTokenExpiresAt - RENEW_MARGIN_MS < Date.now()) {
+      try {
+        auth = { ...auth, tokens: await renew(auth.tokens, auth.clientSecret) };
+      } catch (err) {
+        return { result: { ok: false, message: errorMessage(err) }, auth };
+      }
+    }
+    return { result: await verify(store, auth), auth };
   };
 
   // Theme design: the theme from Shopify, and CLAUDE.md, THEME.md and customizations.md from the
@@ -308,7 +346,7 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
   // The Shopify theme store only installs the newest Horizon, so a store gets a specific version by uploading it
   const saveZip = async (horizon: HorizonVersion): Promise<boolean> => {
     const saving = p.spinner(io);
-    saving.start(`Downloading Horizon ${horizon.version}`);
+    saving.start(`Saving horizon-${horizon.version}.zip, Horizon ${horizon.version} from GitHub, for you to upload`);
     try {
       saving.stop(`Saved ${await options.saveHorizonZip(horizon)}`);
       return true;
@@ -323,6 +361,21 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
   const themeDirHasFiles = () => pathKind(themeDir) === "folder" && readdirSync(themeDir).length > 0;
   const claudeMd = readText(path.join(cwd, "CLAUDE.md"));
   const themeMd = readText(path.join(cwd, "THEME.md"));
+
+  // A CLAUDE.md setup didn't write (from /init, or by hand) would otherwise stay as it is, without the
+  // project's rules. Replacing it keeps the old one as a backup; keeping it means Claude lacks the rules.
+  const askForeignClaudeMd = async (project: string): Promise<boolean> => {
+    if (claudeMd === undefined || claudeMdKind(claudeMd) !== undefined) return false;
+    const replace = await ask(
+      p.confirm({
+        ...io,
+        message: `CLAUDE.md wasn't written by setup. Replace it with the ${project}'s CLAUDE.md? Yours is kept as CLAUDE.md.bak.`,
+        initialValue: true,
+      })
+    );
+    if (!replace) p.log.warn("Keeping your CLAUDE.md, so Claude won't get the project's rules. Merge them in from the template by hand.", io);
+    return replace;
+  };
 
   const askPassword = async (info: StoreInfo | undefined) => {
     if (info?.passwordProtected === false) return undefined;
@@ -346,11 +399,13 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
     first: StoreInfo | undefined,
     index: TemplateIndex,
     chosen: HorizonVersion
-  ): Promise<{ project: ProjectAnswer; info: StoreInfo | undefined }> => {
+  ): Promise<{ project: ProjectAnswer; info: StoreInfo | undefined; auth: AuthAnswers }> => {
     let info = first;
     const zips = new Set<string>();
     let horizon: HorizonVersion;
     let name: string;
+    // Only the first check stops setup when the live theme can't be read; while waiting, a miss is retried
+    let rechecked = false;
     for (;;) {
       const live = info?.liveTheme;
       const check = checkLiveTheme(
@@ -359,44 +414,48 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
         { current: chosen, supported: [chosen] }
       );
       name = live ? ` "${live.name}"` : "";
-      // Only a live theme that can't be read at all stops setup: switching themes can't fix missing access.
+      if (check.status === "match") {
+        horizon = check.horizon;
+        break;
+      }
+      const target = check.current;
+      const zip = `horizon-${target.version}.zip`;
+
+      // A live theme that can't be read at first means missing access, which switching themes can't fix.
       // A Horizon theme whose version can't be read is switched like any other mismatch.
-      if (check.status === "unknown" && !live) {
+      if (check.status === "unknown" && !live && !rechecked) {
         p.log.warn(
           `Couldn't read the live theme (${check.reason}), so setup can't check it's a Horizon version the template supports. The app needs the read_themes scope; then run setup again.`,
           io
         );
         throw new Stopped();
       }
-      if (check.status === "match") {
-        horizon = check.horizon;
-        break;
-      }
-
-      const target = check.current;
-      const zip = `horizon-${target.version}.zip`;
-      // A live theme on another supported version can be kept by choosing that version instead
-      const other =
-        check.status === "older" || check.status === "newer"
-          ? index.supported.some(({ version }) => version === check.version)
-            ? `, or cancel and run setup again choosing Horizon ${check.version}`
-            : check.status === "newer"
-              ? `, or cancel and run setup again once the template supports ${check.version}`
-              : ""
-          : "";
+      if (check.status === "unknown" && !live) {
+        p.log.warn(`Couldn't read the live theme this time (${check.reason}). Check again in a moment.`, io);
+      } else {
+        // A live theme on another supported version can be kept by choosing that version instead
+        const other =
+          check.status === "older" || check.status === "newer"
+            ? index.supported.some(({ version }) => version === check.version)
+              ? `, or cancel and run setup again choosing Horizon ${check.version}`
+              : check.status === "newer"
+                ? `, or cancel and run setup again once the template supports ${check.version}`
+                : ""
+            : "";
       p.log.warn(
-        check.status === "not-horizon"
-          ? `The live theme${name} isn't Horizon. Switch the store to Horizon ${target.version}.`
-          : check.status === "unknown"
-            ? `The live theme${name} is Horizon, but its version couldn't be read. Switch the store to Horizon ${target.version}.`
-            : `The live theme${name} is Horizon ${check.version}, ${check.status} than Horizon ${target.version}, the version you chose. Switch the store to Horizon ${target.version}${other}.`,
-        io
-      );
-      if (!zips.has(target.version) && (await saveZip(target))) zips.add(target.version);
-      p.log.info(
-        `The Shopify theme store only installs the newest Horizon. To put Horizon ${target.version} on the store, upload ${zip} in the Shopify admin (Online Store → Themes → Add theme → Upload zip file) and publish it. Setup waits here and keeps your answers.`,
-        io
-      );
+          check.status === "not-horizon"
+            ? `The live theme${name} isn't Horizon. Switch the store to Horizon ${target.version}.`
+            : check.status === "unknown"
+              ? `The live theme${name} is Horizon, but its version couldn't be read. Switch the store to Horizon ${target.version}.`
+              : `The live theme${name} is Horizon ${check.version}, ${check.status} than Horizon ${target.version}, the version you chose. Switch the store to Horizon ${target.version}${other}.`,
+          io
+        );
+        if (!zips.has(target.version) && (await saveZip(target))) zips.add(target.version);
+        p.log.info(
+          `The Shopify theme store only installs the newest Horizon. To put Horizon ${target.version} on the store, upload ${zip} in the Shopify admin (Online Store → Themes → Add theme → Upload zip file) and publish it. Setup waits here and keeps your answers.`,
+          io
+        );
+      }
 
       for (;;) {
         const next = await ask(
@@ -417,16 +476,20 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
         }
         const checking = p.spinner(io);
         checking.start(`Checking the live theme on ${store}`);
-        const result = await verify(store, auth);
+        const checked = await checkStore(store, auth);
+        auth = checked.auth;
+        const result = checked.result;
         if (result.ok) {
           checking.stop(`Checked the live theme on ${store}`);
           info = result;
+          rechecked = true;
           break;
         }
         checking.error(`Couldn't connect: ${result.message}`);
       }
     }
     p.log.success(`The live theme${name} is Horizon ${horizon.version}, the version you chose.`, io);
+    for (const saved of zips) p.log.info(`You can delete horizon-${saved}.zip now; setup doesn't need it.`, io);
 
     const current = [
       themeDirHasFiles() ? `the files in ./${THEME_DIR}` : "",
@@ -447,8 +510,13 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
     ) {
       throw new Cancelled();
     }
+    const replaceClaudeMd = await askForeignClaudeMd("Horizon project");
 
-    return { project: { kind: "horizon", horizon, replace, storefrontPassword: await askPassword(info) }, info };
+    return {
+      project: { kind: "horizon", horizon, replace, replaceClaudeMd, storefrontPassword: await askPassword(info) },
+      info,
+      auth,
+    };
   };
 
   // After the credentials check. The user picks one of the store's unpublished themes (never the live one),
@@ -518,7 +586,8 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
       })
     );
     const theme = themes.find((candidate) => candidate.id === id)!;
-    return { kind: "other", theme, reset, storefrontPassword: await askPassword(info) };
+    const replaceClaudeMd = await askForeignClaudeMd("live-site project");
+    return { kind: "other", theme, reset, replaceClaudeMd, storefrontPassword: await askPassword(info) };
   };
 
   try {
@@ -558,7 +627,9 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
     for (;;) {
       const verifying = p.spinner(io);
       verifying.start(`Checking the credentials with ${store}`);
-      const check = await verify(store, auth);
+      const checked = await checkStore(store, auth);
+      auth = checked.auth;
+      const check = checked.result;
       if (check.ok) {
         verifying.stop(`Connected to ${check.shopName}`);
         info = check;
@@ -585,7 +656,7 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
 
     // A Horizon project may check the store again while waiting for the live theme, so its details replace info
     const horizonProject = mode === "theme" ? await askHorizonProject(store, auth, info, index!, chosen!) : undefined;
-    if (horizonProject) info = horizonProject.info;
+    if (horizonProject) ({ info, auth } = horizonProject);
     const project = horizonProject?.project ?? (mode === "other" ? await askOtherProject(info) : undefined);
 
     let includeDevMcp: boolean;
@@ -642,7 +713,7 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
         `File: ${file} (${existing.hasFile ? "update" : "new"})`,
         `Server: ${existing.serverName}`,
         `Store: ${store}`,
-        `Authentication: ${approvedInBrowser ? "Access token, from approving the app in the browser" : AUTH_LABELS[auth.mode]}`,
+        `Authentication: ${AUTH_LABELS[auth.mode]}`,
         `Shopify Dev MCP: ${devMcpChange}`,
         `Theme edits: ${mode === "connect" ? "off" : mode === "other" ? "files of the chosen copy only; themes locked" : "on, including the live theme"}`,
         // Connecting to a store only keeps other settings already in the file, minus live theme writes
@@ -663,11 +734,28 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
       io
     );
     p.log.message(
-      `The ${auth.mode === "access-token" ? "token" : "client secret"} is saved in plain text, readable only by you, and ${CONFIG_FILE} is added to .gitignore when this folder is a git repo.`,
+      auth.mode === "approved"
+        ? `The client secret is saved in ${CONFIG_FILE} and the expiring token with its refresh token in ./${TOKEN_FILE}, in plain text and readable only by you. Both are added to .gitignore when this folder is a git repo.`
+        : `The ${auth.mode === "access-token" ? "token" : "client secret"} is saved in plain text, readable only by you, and ${CONFIG_FILE} is added to .gitignore when this folder is a git repo.`,
       io
     );
     if (!(await ask(p.confirm({ ...io, message: `Save ${CONFIG_FILE}?`, initialValue: true })))) {
       throw new Cancelled();
+    }
+
+    // The theme comes first, so a failed download leaves .mcp.json and the docs as they were
+    if (project?.kind === "horizon") {
+      const version = project.horizon.version;
+      const downloading = p.spinner(io);
+      downloading.start(`Copying stock Horizon ${version} from GitHub into ./${THEME_DIR}, Claude's local copy (the store isn't changed)`);
+      try {
+        const download = await options.downloadHorizon(project.horizon);
+        downloading.stop(`Copied stock Horizon ${version} into ${download.dir} (${download.files} files)`);
+      } catch (err) {
+        downloading.error(`Couldn't download Horizon: ${errorMessage(err)}`);
+        p.cancel(`Setup stopped. ${CONFIG_FILE} and the project docs weren't changed. Run setup again to retry.`, io);
+        return "failed";
+      }
     }
 
     const saving = p.spinner(io);
@@ -679,17 +767,18 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
       saving.error(`Couldn't save ${CONFIG_FILE}: ${errorMessage(err)}`);
       return "failed";
     }
-    saving.stop(`Saved ${result.path}`);
+    saving.stop(result.tokenFile ? `Saved ${result.path} and ${result.tokenFile}` : `Saved ${result.path}`);
 
+    const secrets = result.tokenFile ? `${CONFIG_FILE} and ${TOKEN_DIR}/` : CONFIG_FILE;
     if (result.createdUploadDir) p.log.info(`Created the upload folder ${result.createdUploadDir}`, io);
-    if (result.gitignore === "added") p.log.info(`Added ${CONFIG_FILE} to .gitignore, so the credentials stay out of git.`, io);
-    if (result.gitignore === "already-ignored") p.log.info(`${CONFIG_FILE} is already ignored by git.`, io);
+    if (result.gitignore === "added") p.log.info(`Added ${secrets} to .gitignore, so the credentials stay out of git.`, io);
+    if (result.gitignore === "already-ignored") p.log.info(`${secrets} ${result.tokenFile ? "are" : "is"} already ignored by git.`, io);
     if (result.gitignore === "git-unavailable") {
-      p.log.warn(`Couldn't run git to check .gitignore. Make sure ${CONFIG_FILE} isn't committed.`, io);
+      p.log.warn(`Couldn't run git to check .gitignore. Make sure ${secrets} ${result.tokenFile ? "aren't" : "isn't"} committed.`, io);
     }
     if (result.tracked) {
       p.log.warn(
-        `${CONFIG_FILE} is already committed. Run \`git rm --cached ${CONFIG_FILE}\` and commit, so the credentials aren't pushed.`,
+        `${secrets} ${result.tokenFile ? "are" : "is"} already committed. Run \`git rm -r --cached ${result.tokenFile ? `${CONFIG_FILE} ${TOKEN_DIR}` : CONFIG_FILE}\` and commit, so the credentials aren't pushed.`,
         io
       );
     }
@@ -703,18 +792,6 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
         complete = false;
         p.log.error(`Couldn't make ./${THEME_DIR}: ${errorMessage(err)}`, io);
       }
-    }
-    if (project?.kind === "horizon") {
-      const downloading = p.spinner(io);
-      downloading.start(`Downloading Horizon ${project.horizon.version}`);
-      try {
-        const download = await options.downloadHorizon(project.horizon);
-        downloading.stop(`Downloaded Horizon ${project.horizon.version} into ${download.dir} (${download.files} files)`);
-      } catch (err) {
-        complete = false;
-        downloading.error(`Couldn't download Horizon: ${errorMessage(err)}`);
-      }
-
     }
     if (project) {
       const horizon = project.kind === "horizon";
@@ -742,10 +819,12 @@ export async function runWizard(options: WizardOptions): Promise<SetupOutcome> {
         const docs = await options.writeProjectDocs({
           kind: project.kind,
           replaceThemeMd: horizon ? project.replace : project.reset,
+          replaceClaudeMd: project.replaceClaudeMd,
           details,
         });
         const list = docs.files.map((doc) => `${doc.name} ${doc.action}`).join(", ");
         writing.stop(horizon ? `Project docs for Horizon ${project.horizon.version}: ${list}` : `Project docs for the live site: ${list}`);
+        if (docs.claudeMdBackup) p.log.info(`Your previous CLAUDE.md is in ${docs.claudeMdBackup}.`, io);
         if (docs.placeholdersLeft) {
           p.log.warn("CLAUDE.md still has [agent: …] placeholders. Ask Claude to fill them in.", io);
         }

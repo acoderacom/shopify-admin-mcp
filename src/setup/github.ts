@@ -14,7 +14,14 @@ export async function githubFetch(url: string, timeoutMs: number, headers: Recor
 
 /** Reads a file from a repository at a branch, tag or commit. Raw files don't count toward the API rate limit. */
 export async function githubRaw(repo: string, ref: string, file: string): Promise<string> {
-  const res = await githubFetch(`https://raw.githubusercontent.com/${repo}/${ref}/${file}`, 30_000);
+  let res: Response;
+  try {
+    res = await githubFetch(`https://raw.githubusercontent.com/${repo}/${ref}/${file}`, 30_000);
+  } catch (err) {
+    // Say which file, so a 404 points at what's missing from the repository
+    if (err instanceof Error && err.message.startsWith("GitHub returned")) throw new Error(`${err.message} for ${repo}/${file}`);
+    throw err;
+  }
   return res.text();
 }
 

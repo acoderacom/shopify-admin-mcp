@@ -161,6 +161,14 @@ describe("fillTemplate", () => {
     expect(fillTemplate(TEMPLATE, { store: "mystore.myshopify.com", horizonVersion: "4.2.0" })).toContain("[agent: insert the password");
   });
 
+  it("drops a password filled in earlier once the storefront has none", () => {
+    const earlier = fillTemplate(TEMPLATE, { ...DETAILS, passwordProtected: true, storefrontPassword: "old" });
+    expect(earlier).toContain("`old`");
+    expect(fillTemplate(earlier, { ...DETAILS, passwordProtected: false, storefrontPassword: undefined })).not.toContain("Storefront password");
+    // Skipping the question on a protected storefront keeps the one already there
+    expect(fillTemplate(earlier, { ...DETAILS, passwordProtected: true, storefrontPassword: undefined })).toContain("`old`");
+  });
+
   it("updates a CLAUDE.md filled in earlier, including the Horizon version, and keeps everything else", () => {
     const earlier = `${fillTemplate(TEMPLATE, DETAILS)}\n- My own rule\n`;
     const updated = fillTemplate(earlier, {
@@ -225,6 +233,28 @@ describe("writeProjectDocs", () => {
     expect(await readFile(path.join(dir, "CLAUDE.md"), "utf8")).toContain("- Store: mystore.myshopify.com (development store)");
     expect(await readFile(path.join(dir, "THEME.md"), "utf8")).toBe("spec 4.2.0 (`theme_version` 4.2.0)");
     expect(await readFile(path.join(dir, "customizations.md"), "utf8")).toBe("# Changes from stock Horizon 4.2.0\n");
+  });
+
+  it("replaces a CLAUDE.md setup didn't write only when asked, keeping it as a backup", async () => {
+    serveTemplate(TEMPLATE_FILES);
+    await writeFile(path.join(dir, "CLAUDE.md"), "# My own notes\n");
+
+    const kept = await writeProjectDocs(dir, { kind: "horizon", replaceThemeMd: false, details: DETAILS });
+    expect(kept.files[0]).toEqual({ name: "CLAUDE.md", action: "kept" });
+    expect(await readFile(path.join(dir, "CLAUDE.md"), "utf8")).toBe("# My own notes\n");
+
+    const replaced = await writeProjectDocs(dir, { kind: "horizon", replaceThemeMd: false, replaceClaudeMd: true, details: DETAILS });
+    expect(replaced.files[0]).toEqual({ name: "CLAUDE.md", action: "replaced" });
+    expect(replaced.claudeMdBackup).toBe(path.join(dir, "CLAUDE.md.bak"));
+    expect(await readFile(path.join(dir, "CLAUDE.md.bak"), "utf8")).toBe("# My own notes\n");
+    expect(await readFile(path.join(dir, "CLAUDE.md"), "utf8")).toContain("- Store: mystore.myshopify.com");
+  });
+
+  it("names the missing file when the template lacks one", async () => {
+    serveTemplate({ "CLAUDE.md": TEMPLATE, "customizations.md": "log" });
+    await expect(writeProjectDocs(dir, { kind: "horizon", replaceThemeMd: false, details: DETAILS })).rejects.toThrow(
+      "GitHub returned 404 for acoderacom/claude-horizon/versions/4.2.0/THEME.md"
+    );
   });
 
   it("keeps the change log, and replaces THEME.md only when asked", async () => {

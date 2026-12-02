@@ -21,6 +21,15 @@ const HORIZON_420: HorizonVersion = { version: "4.2.0", sha: "f9aef27cd24723119f
 const HORIZON_415: HorizonVersion = { version: "4.1.5", sha: "b23375047e46ebf45d537d73ada73966190a0866" };
 const INDEX: TemplateIndex = { current: HORIZON_420, supported: [HORIZON_420] };
 const LIVE_THEME = { id: "gid://shopify/OnlineStoreTheme/111", name: "Horizon", themeName: "Horizon", version: "4.2.0" };
+const TOKENS = {
+  store: "mystore.myshopify.com",
+  clientId: "client-id",
+  accessToken: "shpat_expiring",
+  accessTokenExpiresAt: Date.now() + 3_600_000,
+  refreshToken: "shprt_refresh",
+  refreshTokenExpiresAt: Date.now() + 90 * 86_400_000,
+  scope: "read_themes,write_themes",
+};
 const CONNECTED: VerifyResult = { ok: true, shopName: "My Store", devStore: true, passwordProtected: false, liveTheme: LIVE_THEME };
 const DOCS_CREATED: ProjectDocsResult = {
   files: [
@@ -305,9 +314,13 @@ describe("setup wizard", () => {
     });
   });
 
-  it("gets an access token by approving the app in the browser, without saving the client secret", async () => {
-    const wizard = setup();
-    const { outcome, all, recent, waitFor, press, verify, save, approveInBrowser, openInBrowser } = wizard;
+  it("gets an expiring token by approving the app in the browser, saving it with what renews it", async () => {
+    const approveInBrowser = vi.fn<WizardOptions["approveInBrowser"]>(async (input, onUrl) => {
+      onUrl(`https://${input.store}/admin/oauth/authorize?client_id=${input.clientId}`);
+      return { accessToken: TOKENS.accessToken, scope: "read_themes,write_themes", tokens: TOKENS };
+    });
+    const wizard = setup({ approveInBrowser });
+    const { outcome, all, recent, waitFor, press, verify, save, openInBrowser } = wizard;
 
     await waitFor(MODE_QUESTION);
     await press(ENTER);
@@ -320,6 +333,7 @@ describe("setup wizard", () => {
     // The redirect URL to add to the app's version comes first
     expect(all()).toContain("add this redirect URL to the app's version, then release the version:");
     expect(all()).toContain("http://localhost:3457/auth/callback");
+    expect(all()).toContain("Shopify requires an IP allowlist on apps installed outside their organization.");
     await press("client-id", ENTER);
     await waitFor("Client secret");
     await press("shpss_secret", ENTER);
@@ -336,17 +350,85 @@ describe("setup wizard", () => {
     expect(openInBrowser).toHaveBeenCalledWith("https://mystore.myshopify.com/admin/oauth/authorize?client_id=client-id");
     expect(all()).toContain("If it doesn't open, go to:");
     expect(all()).toContain("Approved. Scopes granted: read_themes,write_themes");
-    // The token, not the secret, is checked and saved
-    expect(verify).toHaveBeenCalledWith("mystore.myshopify.com", { mode: "access-token", accessToken: "shpat_approved" });
+    const approved = { mode: "approved", clientId: "client-id", clientSecret: "shpss_secret", tokens: TOKENS, tokenFile: path.join(cwd, ".shopify-admin-mcp", "token.json") };
+    expect(verify).toHaveBeenCalledWith("mystore.myshopify.com", approved);
     await press("n");
     await waitFor("Save .mcp.json?");
-    expect(all()).toContain("Authentication: Access token, from approving the app in the browser");
+    expect(all()).toContain("Authentication: Client ID and secret, approved in the browser (expiring token, renewed automatically)");
+    expect(all()).toContain("the expiring token with its refresh token in ./.shopify-admin-mcp/token.json");
     expect(all()).not.toContain("shpss_secret");
-    expect(all()).not.toContain("shpat_approved");
+    expect(all()).not.toContain(TOKENS.accessToken);
+    await press(ENTER);
+
+    await expect(outcome).resolves.toBe("saved");
+    expect(savedAnswers(save).auth).toEqual(approved);
+  });
+
+  it("saves a non-expiring token from the approval as an access token, saying so", async () => {
+    const wizard = setup();
+    const { outcome, all, waitFor, press, save } = wizard;
+
+    await waitFor(MODE_QUESTION);
+    await press(ENTER);
+    await waitFor("Store domain");
+    await press("mystore", ENTER);
+    await waitFor("How does the app authenticate?");
+    await press(DOWN, DOWN, ENTER);
+    await waitFor("Client ID");
+    await press("client-id", ENTER);
+    await waitFor("Client secret");
+    await press("shpss_secret", ENTER);
+    await waitFor("Access scopes to request");
+    await press(ENTER);
+    await waitFor("Redirect URL added and the version released?");
+    await press(ENTER);
+    await waitFor("Also add the Shopify Dev MCP server?");
+    expect(all()).toContain("Shopify gave a token that never expires instead of an expiring one");
+    await press("n");
+    await waitFor("Save .mcp.json?");
     await press(ENTER);
 
     await expect(outcome).resolves.toBe("saved");
     expect(savedAnswers(save).auth).toEqual({ mode: "access-token", accessToken: "shpat_approved" });
+  });
+
+  it("offers to keep an approval saved here, renewing its expired token before the check", async () => {
+    const tokenFile = path.join(cwd, ".shopify-admin-mcp", "token.json");
+    const expired = { ...TOKENS, accessTokenExpiresAt: Date.now() - 1000 };
+    await mkdir(path.dirname(tokenFile), { recursive: true });
+    await writeFile(tokenFile, JSON.stringify(expired));
+    const renewed = { ...TOKENS, accessToken: "shpat_renewed", refreshToken: "shprt_renewed" };
+    const renewApproval = vi.fn<NonNullable<WizardOptions["renewApproval"]>>(async () => renewed);
+    const existing = describeExisting({
+      mcpServers: {
+        "shopify-admin-mcp": {
+          command: "npx",
+          args: ["-y", "@acodera/shopify-admin-mcp@latest"],
+          env: { SHOPIFY_STORE: "mystore.myshopify.com", SHOPIFY_CLIENT_ID: "client-id", SHOPIFY_CLIENT_SECRET: "shpss_secret", SHOPIFY_TOKEN_FILE: tokenFile },
+        },
+      },
+    });
+    const wizard = setup({ existing, renewApproval });
+    const { outcome, recent, waitFor, press, verify, save, approveInBrowser } = wizard;
+
+    await waitFor(MODE_QUESTION);
+    await press(ENTER);
+    await waitFor("Store domain");
+    await press(ENTER);
+    await waitFor("How does the app authenticate?");
+    expect(recent()).toContain("● Client ID and secret, approved in the browser: keep the approval saved here");
+    expect(recent()).toContain("Client ID and secret, approved in the browser: approve again");
+    await press(ENTER);
+    await waitFor("Also add the Shopify Dev MCP server?");
+    expect(approveInBrowser).not.toHaveBeenCalled();
+    expect(renewApproval).toHaveBeenCalledWith(expired, "shpss_secret");
+    expect(verify.mock.calls[0]![1]).toMatchObject({ mode: "approved", tokens: renewed });
+    await press("n");
+    await waitFor("Save .mcp.json?");
+    await press(ENTER);
+
+    await expect(outcome).resolves.toBe("saved");
+    expect(savedAnswers(save).auth).toEqual({ mode: "approved", clientId: "client-id", clientSecret: "shpss_secret", tokens: renewed, tokenFile });
   });
 
   it("offers the approval again after it fails", async () => {
@@ -547,11 +629,13 @@ describe("setup wizard: Horizon project", () => {
         disableRawGraphql: false,
       },
     });
-    expect(save.mock.invocationCallOrder[0]).toBeLessThan(downloadHorizon.mock.invocationCallOrder[0]!);
+    // The theme is downloaded before .mcp.json is saved, so a failed download changes nothing
+    expect(downloadHorizon.mock.invocationCallOrder[0]).toBeLessThan(save.mock.invocationCallOrder[0]!);
     expect(downloadHorizon).toHaveBeenCalledWith(HORIZON_420);
     expect(writeProjectDocs).toHaveBeenCalledWith({
       kind: "horizon",
       replaceThemeMd: false,
+      replaceClaudeMd: false,
       details: {
         store: "mystore.myshopify.com",
         horizonVersion: "4.2.0",
@@ -561,7 +645,7 @@ describe("setup wizard: Horizon project", () => {
         storefrontPassword: "123",
       },
     });
-    expect(recent()).toContain(`Downloaded Horizon 4.2.0 into ${path.join(cwd, "theme")} (484 files)`);
+    expect(recent()).toContain(`Copied stock Horizon 4.2.0 into ${path.join(cwd, "theme")} (484 files)`);
     expect(recent()).toContain("Project docs for Horizon 4.2.0: CLAUDE.md created, THEME.md created, customizations.md created");
   });
 
@@ -737,6 +821,56 @@ describe("setup wizard: Horizon project", () => {
     expect(verify).toHaveBeenCalledTimes(3);
   });
 
+  it("keeps waiting when a check while waiting can't read the live theme, and says the zip can go once it matches", async () => {
+    const older = { ...CONNECTED, liveTheme: { ...LIVE_THEME, version: "4.1.3" } };
+    const unreadable = { ...CONNECTED, liveTheme: undefined, liveThemeError: "Shopify didn't return it" };
+    const verify = vi.fn<WizardOptions["verify"]>().mockResolvedValueOnce(older).mockResolvedValueOnce(unreadable).mockResolvedValue(CONNECTED);
+    const wizard = setup({ verify });
+    const { outcome, all, recent, waitFor, press, saveHorizonZip } = wizard;
+
+    await toTheme(wizard);
+    await waitFor("What next?");
+    await press(ENTER);
+    await waitFor("Couldn't read the live theme this time (Shopify didn't return it). Check again in a moment.");
+    await waitFor("What next?");
+    expect(all()).not.toContain("Setup stopped");
+    expect(saveHorizonZip).toHaveBeenCalledTimes(1);
+    await press(ENTER);
+    await waitFor("Save .mcp.json?");
+    expect(recent()).toContain("You can delete horizon-4.2.0.zip now; setup doesn't need it.");
+    await press(ENTER);
+
+    await expect(outcome).resolves.toBe("saved");
+  });
+
+  it("asks before replacing a CLAUDE.md setup didn't write, keeping it as a backup", async () => {
+    await writeFile(path.join(cwd, "CLAUDE.md"), "# My own notes\n");
+    const writeProjectDocs = vi.fn<WizardOptions["writeProjectDocs"]>(async () => ({ ...DOCS_CREATED, claudeMdBackup: path.join(cwd, "CLAUDE.md.bak") }));
+    const wizard = setup({ writeProjectDocs });
+    const { outcome, recent, waitFor, press } = wizard;
+
+    await toTheme(wizard);
+    await waitFor("CLAUDE.md wasn't written by setup. Replace it with the Horizon project's CLAUDE.md? Yours is kept as CLAUDE.md.bak.");
+    await press(ENTER);
+    await waitFor("Save .mcp.json?");
+    await press(ENTER);
+
+    await expect(outcome).resolves.toBe("saved");
+    expect(writeProjectDocs.mock.calls[0]![0]).toMatchObject({ replaceClaudeMd: true });
+    expect(recent()).toContain(`Your previous CLAUDE.md is in ${path.join(cwd, "CLAUDE.md.bak")}.`);
+
+    // Declining keeps it, with a warning
+    const declined = setup();
+    await toTheme(declined);
+    await declined.waitFor("CLAUDE.md wasn't written by setup.");
+    await declined.press("n");
+    await declined.waitFor("Save .mcp.json?");
+    expect(declined.recent()).toContain("Keeping your CLAUDE.md, so Claude won't get the project's rules.");
+    await declined.press(ENTER);
+    await expect(declined.outcome).resolves.toBe("saved");
+    expect(declined.writeProjectDocs.mock.calls[0]![0]).toMatchObject({ replaceClaudeMd: false });
+  });
+
   it("stops when the live theme can't be read, without a zip", async () => {
     const wizard = setup({ verify: async () => ({ ...CONNECTED, liveTheme: undefined, liveThemeError: "Access denied for themes field" }) });
     const { outcome, recent, waitFor, saveHorizonZip } = wizard;
@@ -819,7 +953,7 @@ describe("setup wizard: Horizon project", () => {
     await expect(outcome).resolves.toBe("cancelled");
   });
 
-  it("still writes the docs when the theme download fails, and reports it", async () => {
+  it("changes nothing when the theme download fails: no .mcp.json and no docs", async () => {
     const downloadHorizon = vi.fn<WizardOptions["downloadHorizon"]>(async () => Promise.reject(new Error("GitHub returned 500")));
     const wizard = setup({ downloadHorizon });
     const { outcome, recent, waitFor, press, save, writeProjectDocs } = wizard;
@@ -829,10 +963,10 @@ describe("setup wizard: Horizon project", () => {
     await press(ENTER);
 
     await expect(outcome).resolves.toBe("failed");
-    expect(save).toHaveBeenCalled();
-    expect(writeProjectDocs).toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(writeProjectDocs).not.toHaveBeenCalled();
     expect(recent()).toContain("Couldn't download Horizon: GitHub returned 500");
-    expect(recent()).toContain(".mcp.json is saved. Run setup again to finish the theme project.");
+    expect(recent()).toContain("Setup stopped. .mcp.json and the project docs weren't changed. Run setup again to retry.");
   });
 
   it("stops theme design when ./theme is a file", async () => {
@@ -910,6 +1044,7 @@ describe("setup wizard: Horizon project", () => {
       expect(writeProjectDocs).toHaveBeenCalledWith({
         kind: "other",
         replaceThemeMd: false,
+        replaceClaudeMd: false,
         details: {
           store: "mystore.myshopify.com",
           horizonVersion: undefined,

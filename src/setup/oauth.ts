@@ -1,12 +1,14 @@
 import { spawn } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { isExpiringResponse, tokenSetFrom, type ExpiringTokenResponse, type TokenSet } from "../auth/token-file.js";
 
 /**
  * Gets an Admin API access token for an app that's installed on a store outside the app's
  * organization, where the client credentials grant is refused: the user approves the app in the
  * browser, Shopify redirects to a local callback with a code, and the code is exchanged for an
- * offline access token (the authorization code grant).
+ * offline access token (the authorization code grant). It asks for an expiring token, which Shopify
+ * requires for apps created on or after December 1, 2026: it lasts an hour and comes with a refresh token.
  */
 export const OAUTH_PORT = 3457;
 export const REDIRECT_URI = `http://localhost:${OAUTH_PORT}/auth/callback`;
@@ -26,6 +28,8 @@ export interface ApprovalResult {
   accessToken: string;
   /** The scopes Shopify granted, comma-separated. */
   scope: string;
+  /** The expiring token with its refresh token; undefined when Shopify gave a non-expiring token instead. */
+  tokens?: TokenSet;
 }
 
 export function authorizeUrl(input: ApprovalInput, state: string): string {
@@ -60,16 +64,16 @@ export function verifyCallback(params: URLSearchParams, input: ApprovalInput, st
   return code;
 }
 
-/** Exchanges the code for an offline access token, which lasts until the app is uninstalled or its secret rotated. */
+/** Exchanges the code for an expiring offline access token and its refresh token (expiring=1). */
 export async function exchangeCode(input: ApprovalInput, code: string): Promise<ApprovalResult> {
   const res = await fetch(`https://${input.store}/admin/oauth/access_token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-    body: new URLSearchParams({ client_id: input.clientId, client_secret: input.clientSecret, code }),
+    body: new URLSearchParams({ client_id: input.clientId, client_secret: input.clientSecret, code, expiring: "1" }),
     signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
   });
   const text = await res.text();
-  let body: { access_token?: string; scope?: string; error_description?: string; error?: string } = {};
+  let body: Partial<ExpiringTokenResponse> & { error_description?: string; error?: string } = {};
   try {
     body = JSON.parse(text);
   } catch {
@@ -79,7 +83,11 @@ export async function exchangeCode(input: ApprovalInput, code: string): Promise<
     const reason = body.error_description ?? body.error ?? /Oauth error ([a-z_]+)/.exec(text)?.[1] ?? `HTTP ${res.status}`;
     throw new Error(`Shopify didn't exchange the code for a token: ${reason}`);
   }
-  return { accessToken: body.access_token, scope: body.scope ?? "" };
+  return {
+    accessToken: body.access_token,
+    scope: body.scope ?? "",
+    tokens: isExpiringResponse(body) ? tokenSetFrom(input.store, input.clientId, body) : undefined,
+  };
 }
 
 function page(title: string, text: string): string {

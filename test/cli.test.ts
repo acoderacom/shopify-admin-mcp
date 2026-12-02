@@ -15,6 +15,7 @@ const ENV_KEYS = [
   "SHOPIFY_ALLOW_LIVE_THEME_WRITES",
   "SHOPIFY_DISABLE_RAW_GRAPHQL",
   "SHOPIFY_DISABLE_THEME_WRITES",
+  "SHOPIFY_TOKEN_FILE",
 ];
 
 const parse = (...args: string[]) => parseArgs(["node", "shopify-admin-mcp", ...args]);
@@ -236,5 +237,18 @@ describe("parseArgs", () => {
 
   it("requires credentials", () => {
     expect(() => parse("--store", "s", "--client-id", "id")).toThrow("exit 1");
+  });
+
+  it("uses an approval's token file with the client credentials that renew it", () => {
+    vi.stubEnv("SHOPIFY_TOKEN_FILE", "tokens/token.json");
+    const config = parse("--store", "s", "--client-id", "id", "--client-secret", "secret");
+    expect(config.auth).toEqual({ mode: "refresh-token", clientId: "id", clientSecret: "secret", tokenFile: path.resolve("tokens/token.json") });
+    // An access token still wins
+    expect(parse("--store", "s", "--access-token", "t").auth.mode).toBe("access-token");
+  });
+
+  it("refuses a token file without the client secret that renews it", () => {
+    expect(() => parse("--store", "s", "--client-id", "id", "--token-file", "/t.json")).toThrow("exit 1");
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining("A token file needs the app's client ID and secret"));
   });
 });

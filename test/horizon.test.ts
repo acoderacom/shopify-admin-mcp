@@ -58,6 +58,19 @@ describe("downloadHorizon", () => {
     expect(await readdir(dir)).toEqual(["theme"]);
   });
 
+  it("makes an ordinary folder and clears folders an interrupted run left behind", async () => {
+    await mkdir(path.join(dir, ".theme-download-old"));
+    await mkdir(path.join(dir, ".theme-previous-99"));
+    serve(tar(entry("horizon-abc123/layout/theme.liquid", "<html></html>")));
+
+    await downloadHorizon(dir, HORIZON);
+    expect((await readdir(dir)).sort()).toEqual(["theme"]);
+    if (process.platform !== "win32") {
+      const { stat } = await import("node:fs/promises");
+      expect((await stat(path.join(dir, "theme"))).mode & 0o777).toBe(0o755);
+    }
+  });
+
   it("reports a failed download", async () => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => new Response("", { status: 404 })));
 

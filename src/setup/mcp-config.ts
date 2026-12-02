@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { appendFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { TOKEN_DIR, writeTokenFile, type TokenSet } from "../auth/token-file.js";
 import { TOOLSETS, provided, type Toolset } from "../utils/cli.js";
 
 const run = promisify(execFile);
@@ -14,7 +15,12 @@ const DEV_MCP_PACKAGE = "@shopify/dev-mcp";
 
 export type AuthAnswers =
   | { mode: "access-token"; accessToken: string }
-  | { mode: "client-credentials"; clientId: string; clientSecret: string };
+  | { mode: "client-credentials"; clientId: string; clientSecret: string }
+  /**
+   * An expiring token from approving the app in the browser. The server renews it with the client ID,
+   * secret and the refresh token, and keeps the current pair in tokenFile (an absolute path).
+   */
+  | { mode: "approved"; clientId: string; clientSecret: string; tokens: TokenSet; tokenFile: string };
 
 export interface AdvancedAnswers {
   readOnly: boolean;
@@ -63,6 +69,8 @@ export interface ExistingSetup {
   accessToken?: string;
   clientId?: string;
   clientSecret?: string;
+  /** Absolute path of the token file of an approval in the browser. */
+  tokenFile?: string;
   advanced: AdvancedAnswers;
 }
 
@@ -74,6 +82,8 @@ export type GitignoreResult =
 
 export interface SaveResult {
   path: string;
+  /** The token file, for an approval in the browser. */
+  tokenFile?: string;
   gitignore: GitignoreResult;
   /** The file is committed, so ignoring it doesn't stop its secrets being pushed. */
   tracked: boolean;
@@ -89,6 +99,7 @@ const VALUE_FLAGS = [
   "--clientId",
   "--client-secret",
   "--clientSecret",
+  "--token-file",
   "--upload-dir",
   "--theme-dir",
   "--toolsets",
@@ -100,6 +111,7 @@ const ENV = {
   accessToken: "SHOPIFY_ACCESS_TOKEN",
   clientId: "SHOPIFY_CLIENT_ID",
   clientSecret: "SHOPIFY_CLIENT_SECRET",
+  tokenFile: "SHOPIFY_TOKEN_FILE",
   readOnly: "SHOPIFY_READ_ONLY",
   allowLiveThemeWrites: "SHOPIFY_ALLOW_LIVE_THEME_WRITES",
   uploadDir: "SHOPIFY_UPLOAD_DIR",
@@ -175,6 +187,7 @@ export function describeExisting(config: McpConfig | undefined): ExistingSetup {
   const accessToken = option(entry, ["--access-token"], ENV.accessToken);
   const clientId = option(entry, ["--client-id", "--clientId"], ENV.clientId);
   const clientSecret = option(entry, ["--client-secret", "--clientSecret"], ENV.clientSecret);
+  const tokenFile = option(entry, ["--token-file"], ENV.tokenFile);
   const uploadDir = option(entry, ["--upload-dir"], ENV.uploadDir);
   const themeDir = option(entry, ["--theme-dir"], ENV.themeDir);
   const toolsets = option(entry, ["--toolsets"], ENV.toolsets)
@@ -188,10 +201,12 @@ export function describeExisting(config: McpConfig | undefined): ExistingSetup {
     hasServer: entry !== undefined,
     hasDevMcp: findServer(servers, DEV_MCP_NAME, DEV_MCP_PACKAGE) !== undefined,
     store: option(entry, ["--store"], ENV.store),
-    authMode: accessToken ? "access-token" : clientId || clientSecret ? "client-credentials" : undefined,
+    // The server's order: an access token wins, then a token file, then client credentials
+    authMode: accessToken ? "access-token" : tokenFile ? "approved" : clientId || clientSecret ? "client-credentials" : undefined,
     accessToken,
     clientId,
     clientSecret,
+    tokenFile: accessToken ? undefined : tokenFile,
     advanced: {
       readOnly: flag(entry, "--read-only", ENV.readOnly),
       allowLiveThemeWrites: flag(entry, "--allow-live-theme-writes", ENV.allowLiveThemeWrites),
@@ -234,10 +249,12 @@ function buildEnv(
     set(ENV.accessToken, answers.auth.accessToken);
     set(ENV.clientId, undefined);
     set(ENV.clientSecret, undefined);
+    set(ENV.tokenFile, undefined);
   } else {
     set(ENV.accessToken, undefined);
     set(ENV.clientId, answers.auth.clientId);
     set(ENV.clientSecret, answers.auth.clientSecret);
+    set(ENV.tokenFile, answers.auth.mode === "approved" ? answers.auth.tokenFile : undefined);
   }
   setFlag(ENV.readOnly, advanced.readOnly);
   setFlag(ENV.allowLiveThemeWrites, advanced.allowLiveThemeWrites && !answers.disableThemeWrites);
@@ -305,21 +322,30 @@ async function git(dir: string, args: string[]): Promise<number> {
   }
 }
 
-/** Adds .mcp.json to the folder's .gitignore when the folder is in a git repo and doesn't ignore it yet. */
-export async function ensureGitignored(dir: string): Promise<{ result: GitignoreResult; tracked: boolean }> {
+/**
+ * Adds .mcp.json, and the token folder when there is one, to the folder's .gitignore when the folder is
+ * in a git repo and doesn't ignore them yet. `tracked` is whether either is already committed.
+ */
+export async function ensureGitignored(dir: string, withTokens = false): Promise<{ result: GitignoreResult; tracked: boolean }> {
+  const entries = withTokens ? [CONFIG_FILE, `${TOKEN_DIR}/`] : [CONFIG_FILE];
   try {
     if ((await git(dir, ["rev-parse", "--is-inside-work-tree"])) !== 0) {
       return { result: "not-a-repo", tracked: false };
     }
-    const tracked = (await git(dir, ["ls-files", "--error-unmatch", CONFIG_FILE])) === 0;
-    if ((await git(dir, ["check-ignore", "-q", CONFIG_FILE])) === 0) {
-      return { result: "already-ignored", tracked };
+    let tracked = false;
+    const missing: string[] = [];
+    for (const entry of entries) {
+      if ((await git(dir, ["ls-files", "--error-unmatch", entry])) === 0) tracked = true;
+      // A folder is checked through a path inside it, since check-ignore matches "dir/" only for paths below it
+      const probe = entry.endsWith("/") ? `${entry}token.json` : entry;
+      if ((await git(dir, ["check-ignore", "-q", probe])) !== 0) missing.push(entry);
     }
+    if (missing.length === 0) return { result: "already-ignored", tracked };
 
     const gitignore = path.join(dir, ".gitignore");
     const current = await readFile(gitignore, "utf8").catch(() => "");
     const separator = current === "" || current.endsWith("\n") ? "" : "\n";
-    await appendFile(gitignore, `${separator}${CONFIG_FILE}\n`);
+    await appendFile(gitignore, `${separator}${missing.join("\n")}\n`);
     return { result: "added", tracked };
   } catch {
     return { result: "git-unavailable", tracked: false };
@@ -345,7 +371,17 @@ export async function saveSetup(dir: string, answers: SetupAnswers): Promise<Sav
   const createUploadDir = uploadDir !== undefined && !(await exists(uploadDir));
   if (createUploadDir) await mkdir(uploadDir, { recursive: true });
 
+  // The tokens first, so .mcp.json never points at a token file that isn't there
+  const { auth } = answers;
+  if (auth.mode === "approved") await writeTokenFile(auth.tokenFile, auth.tokens);
+
   const file = await writeMcpConfig(dir, config);
-  const { result, tracked } = await ensureGitignored(dir);
-  return { path: file, gitignore: result, tracked, createdUploadDir: createUploadDir ? uploadDir : undefined };
+  const { result, tracked } = await ensureGitignored(dir, auth.mode === "approved");
+  return {
+    path: file,
+    tokenFile: auth.mode === "approved" ? auth.tokenFile : undefined,
+    gitignore: result,
+    tracked,
+    createdUploadDir: createUploadDir ? uploadDir : undefined,
+  };
 }
